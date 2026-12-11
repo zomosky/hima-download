@@ -14,7 +14,7 @@ from rich.table import Table
 
 from .config import settings
 from .downloader import run_jobs
-from .ftp_client import FTPClient
+from .http_client import create_client
 from .planner import filter_missing, iter_timelines, plan_jobs
 from .runconfig import load_run_config
 
@@ -83,7 +83,15 @@ def _reattach_file_log(verbose: bool) -> None:
 
 def _print_settings() -> None:
     t = Table(title="hima-download settings", show_header=False)
-    t.add_row("FTP host", settings.ftp_host)
+    if settings.use_http:
+        t.add_row("Transport", "HTTPS")
+        t.add_row("HTTP base URL", settings.http_base_url)
+        if settings.http_proxy:
+            t.add_row("HTTP proxy", settings.http_proxy)
+        t.add_row("HTTP timeout", f"{settings.http_timeout}s")
+    else:
+        t.add_row("Transport", "FTP")
+        t.add_row("FTP host", settings.ftp_host)
     t.add_row("data_dir", str(settings.data_dir))
     t.add_row("products", ",".join(settings.products))
     t.add_row("minutes", ",".join(settings.minutes))
@@ -99,11 +107,13 @@ _VERBOSE = False
 
 
 @app.callback()
-def _root(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
+def _root(ctx: typer.Context, verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
     global _VERBOSE
     _VERBOSE = verbose
     _setup_logging(verbose)
-    settings.validate()
+    # `run` loads YAML overrides (which may enable HTTPS without FTP creds) before validating.
+    if ctx.invoked_subcommand != "run":
+        settings.validate()
 
 
 @app.command()
@@ -114,10 +124,13 @@ def info() -> None:
 
 @app.command()
 def probe() -> None:
-    """Quick FTP health-check: login + list root + list latest hour for each product."""
-    with FTPClient() as c:
-        root = c.listdir("/")
-        console.print(f"[green]Login OK[/]. Root entries: {len(root)}")
+    """Quick connectivity health-check: connect + list latest hour for each product."""
+    with create_client() as c:
+        if settings.use_http:
+            console.print(f"[green]HTTPS endpoint[/]: {settings.http_base_url}")
+        else:
+            root = c.listdir("/")
+            console.print(f"[green]Login OK[/]. Root entries: {len(root)}")
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         for pcode in settings.products:
             from .catalog import PRODUCTS, remote_hour_dir

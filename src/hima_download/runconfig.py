@@ -13,6 +13,9 @@ Mode = Literal["backfill", "realtime"]
 
 # Fields in Settings that may be overridden via YAML.
 _OVERRIDABLE = {
+    "http_base_url",
+    "http_timeout",
+    "http_proxy",
     "data_dir",
     "concurrency",
     "products",

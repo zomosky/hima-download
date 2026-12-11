@@ -18,26 +18,27 @@ from rich.progress import (
 )
 
 from .config import settings
-from .ftp_client import FTPClient, RemoteNotFound
+from .ftp_client import RemoteNotFound
+from .http_client import RemoteClient, create_client
 from .planner import Job
 
 
 _tls = threading.local()
 
 
-def _worker_ftp() -> FTPClient:
-    c = getattr(_tls, "ftp", None)
+def _worker_client() -> RemoteClient:
+    c = getattr(_tls, "client", None)
     if c is None:
-        c = FTPClient()
-        _tls.ftp = c
+        c = create_client()
+        _tls.client = c
     return c
 
 
-def _close_worker_ftp(_=None) -> None:
-    c = getattr(_tls, "ftp", None)
+def _close_worker_client(_=None) -> None:
+    c = getattr(_tls, "client", None)
     if c is not None:
         c.close()
-        _tls.ftp = None
+        _tls.client = None
 
 
 @dataclass
@@ -49,7 +50,7 @@ class DownloadResult:
 
 def _download_with_retry(job: Job, on_bytes) -> tuple[bool, int, str | None]:
     """Run one download with manual retries; rewind progress between attempts."""
-    ftp = _worker_ftp()
+    client = _worker_client()
     acc = 0  # bytes advanced on the progress bar for this attempt
 
     def _cb(n: int) -> None:
@@ -60,8 +61,8 @@ def _download_with_retry(job: Job, on_bytes) -> tuple[bool, int, str | None]:
     last_err: str | None = None
     for attempt in range(1, settings.max_retries + 1):
         try:
-            ftp.download(job.remote_path, job.local_path,
-                         expected_size=job.expected_size, on_bytes=_cb)
+            client.download(job.remote_path, job.local_path,
+                            expected_size=job.expected_size, on_bytes=_cb)
             return True, job.expected_size, None
         except RemoteNotFound as e:
             on_bytes(-acc)  # rewind
@@ -117,7 +118,7 @@ def run_jobs(jobs: list[Job]) -> DownloadResult:
                         result.failed += 1
                         logger.error(err or "unknown download error")
             finally:
-                close_futs = [pool.submit(_close_worker_ftp) for _ in range(settings.concurrency)]
+                close_futs = [pool.submit(_close_worker_client) for _ in range(settings.concurrency)]
                 for cf in close_futs:
                     try:
                         cf.result(timeout=5)

@@ -6,6 +6,9 @@
 mode: backfill
 
 # ---- Storage & products ----
+# http_base_url: "https://ghrsst.jaxa.jp/nrt/himawari/himawari"  # set to switch from FTP to HTTPS
+# http_timeout: 120
+# http_proxy: "http://127.0.0.1:7890"                            # optional; "direct" disables proxy
 data_dir: ./data                 # where files land: <data_dir>/<PRODUCT>/<YYYYMM>/<file>
 products: [PAR, CLP, ARP]        # any subset of PAR / CLP / ARP
 minutes: ["00", "10"]            # which minutes per hour to grab (default 00,10 for redundancy)

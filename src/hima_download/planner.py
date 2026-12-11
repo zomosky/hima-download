@@ -25,7 +25,7 @@ from .catalog import (
     select_files,
 )
 from .config import settings
-from .ftp_client import FTPClient
+from .http_client import RemoteClient, create_client
 
 
 @dataclass(frozen=True)
@@ -58,32 +58,32 @@ def iter_timelines(start: datetime, end: datetime, minutes: list[str]) -> list[d
 _tls = threading.local()
 
 
-def _worker_ftp() -> FTPClient:
-    c = getattr(_tls, "ftp", None)
+def _worker_client() -> RemoteClient:
+    c = getattr(_tls, "client", None)
     if c is None:
-        c = FTPClient()
-        _tls.ftp = c
+        c = create_client()
+        _tls.client = c
     return c
 
 
-def _close_worker_ftp(_=None) -> None:
-    c = getattr(_tls, "ftp", None)
+def _close_worker_client(_=None) -> None:
+    c = getattr(_tls, "client", None)
     if c is not None:
         c.close()
-        _tls.ftp = None
+        _tls.client = None
 
 
 def _list_one(pcode: str, hour_dir: str) -> tuple[tuple[str, str], list[tuple[str, int]]]:
-    ftp = _worker_ftp()
+    client = _worker_client()
     try:
-        return (pcode, hour_dir), ftp.listdir(hour_dir)
+        return (pcode, hour_dir), client.listdir(hour_dir)
     except Exception as e:
         logger.warning(f"List failed {hour_dir}: {e}")
         return (pcode, hour_dir), []
 
 
 def plan_jobs(
-    client: FTPClient | None,
+    client: RemoteClient | None,
     products: list[str],
     timelines: list[datetime],
 ) -> list[Job]:
@@ -127,7 +127,7 @@ def plan_jobs(
                     cache[key] = listing
                     progress.update(task_id, advance=1)
             finally:
-                close_futs = [pool.submit(_close_worker_ftp) for _ in range(settings.concurrency)]
+                close_futs = [pool.submit(_close_worker_client) for _ in range(settings.concurrency)]
                 for cf in close_futs:
                     try:
                         cf.result(timeout=5)

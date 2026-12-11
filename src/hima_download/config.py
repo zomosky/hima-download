@@ -39,6 +39,15 @@ class Settings:
     ftp_user: str = field(default_factory=lambda: _env_str("HIMA_FTP_USER", ""))
     ftp_pass: str = field(default_factory=lambda: _env_str("HIMA_FTP_PASS", ""))
 
+    # Optional HTTPS transport (e.g. JAXA temporary L2 mirror
+    # https://ghrsst.jaxa.jp/nrt/himawari/himawari). When non-empty, HTTPS is used
+    # instead of FTP and FTP credentials are not required.
+    http_base_url: str = field(default_factory=lambda: _env_str("HIMA_HTTP_BASE_URL", ""))
+    http_timeout: int = field(default_factory=lambda: _env_int("HIMA_HTTP_TIMEOUT", 120))
+    # Optional HTTP(S) proxy URL (e.g. http://127.0.0.1:7890); "direct"/"none" disables
+    # env/system proxies; empty uses standard HTTP_PROXY/HTTPS_PROXY / system proxy.
+    http_proxy: str = field(default_factory=lambda: _env_str("HIMA_HTTP_PROXY", ""))
+
     data_dir: Path = field(default_factory=lambda: Path(_env_str("HIMA_DATA_DIR", "./data")).resolve())
     concurrency: int = field(default_factory=lambda: _env_int("HIMA_CONCURRENCY", 4))
 
@@ -72,11 +81,21 @@ class Settings:
                 v = Path(v).expanduser().resolve()
             setattr(self, k, v)
 
+    @property
+    def use_http(self) -> bool:
+        return bool(self.http_base_url.strip())
+
     def validate(self) -> None:
-        if not self.ftp_user or not self.ftp_pass:
-            raise RuntimeError(
-                "HIMA_FTP_USER / HIMA_FTP_PASS not set. Copy .env.example to .env and fill in credentials."
-            )
+        if self.use_http:
+            url = self.http_base_url.strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                raise RuntimeError(f"HIMA_HTTP_BASE_URL must start with http:// or https://, got {url!r}")
+        else:
+            if not self.ftp_user or not self.ftp_pass:
+                raise RuntimeError(
+                    "HIMA_FTP_USER / HIMA_FTP_PASS not set. Copy .env.example to .env and fill in credentials "
+                    "(or set HIMA_HTTP_BASE_URL for HTTPS transport)."
+                )
         bad = [p for p in self.products if p not in {"PAR", "CLP", "ARP"}]
         if bad:
             raise RuntimeError(f"Unknown products in HIMA_PRODUCTS: {bad}")
