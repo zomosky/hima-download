@@ -219,3 +219,75 @@ def test_plan_and_run_jobs_end_to_end_http(mock_jaxa_server, tmp_path: Path, mon
     # Clearing http_base_url restores FTPClient factory
     monkeypatch.setattr(settings, "http_base_url", "")
     assert isinstance(create_client(), FTPClient)
+
+
+def test_http_client_range_resume_on_truncated_stream(tmp_path: Path):
+    """Simulate a CDN/proxy (like Volterra) cutting a slow stream every 3500 bytes;
+    HTTPClient must resume via Range: bytes=<offset>- and assemble the exact file."""
+    payload = bytes((i % 251) for i in range(10_000))
+    fname = "H09_20261214_0110_RFL021_FLDK.02801_02401.nc"
+    requests_seen: list[str | None] = []
+    cap_per_req = 3500
+
+    class TruncatingRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            requests_seen.append(rng)
+            start = 0
+            if rng and rng.startswith("bytes="):
+                start = int(rng[len("bytes="):].split("-", 1)[0])
+            end = len(payload) - 1
+            remaining = payload[start:]
+            send_now = remaining[:cap_per_req]
+            if start > 0:
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(remaining)))
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            # Intentionally write fewer bytes than Content-Length and close the socket.
+            self.wfile.write(send_now)
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), TruncatingRangeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        host, port = srv.server_address
+        c = HTTPClient(base_url=f"http://{host}:{port}", timeout=5, proxy="direct")
+        dest = tmp_path / fname
+        seen_bytes: list[int] = []
+        c.download(
+            f"/pub/himawari/L2/PAR/021/202612/14/01/{fname}",
+            dest,
+            expected_size=len(payload),
+            on_bytes=seen_bytes.append,
+        )
+        assert dest.read_bytes() == payload
+        assert not (tmp_path / f"{fname}.part").exists()
+        assert sum(seen_bytes) == len(payload)
+        assert requests_seen == [None, "bytes=3500-", "bytes=7000-"]
+
+        # Pre-existing .part file resumes from its offset directly.
+        requests_seen.clear()
+        dest2 = tmp_path / "preexisting.nc"
+        (tmp_path / "preexisting.nc.part").write_bytes(payload[:6000])
+        seen_bytes2: list[int] = []
+        c.download(
+            f"/pub/himawari/L2/PAR/021/202612/14/01/{fname}",
+            dest2,
+            expected_size=len(payload),
+            on_bytes=seen_bytes2.append,
+        )
+        assert dest2.read_bytes() == payload
+        assert sum(seen_bytes2) == len(payload)
+        assert requests_seen == ["bytes=6000-", "bytes=9500-"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

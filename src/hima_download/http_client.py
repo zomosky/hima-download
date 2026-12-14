@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Union
 
+from loguru import logger
 from tenacity import (
     retry,
     retry_if_exception,
@@ -30,6 +31,7 @@ from .ftp_client import FTPClient, RemoteNotFound
 
 
 _USER_AGENT = "hima-download/0.1"
+_MAX_RESUME_SEGMENTS = 16
 
 # Standard nginx autoindex line:
 # <a href="H09_20261211_0400_RFL021_FLDK.02801_02401.nc">...</a>  11-Dec-2026 04:21  49002401
@@ -37,6 +39,7 @@ _AUTOINDEX_RE = re.compile(
     r'<a\s+href="([^"]+)"[^>]*>.*?</a>\s+\S+\s+\S+\s+(\d+)\s*$',
     re.IGNORECASE,
 )
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 _RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 
@@ -128,8 +131,11 @@ class HTTPClient:
         self.proxy = proxy if proxy is not None else settings.http_proxy
         self._opener = _build_opener(self.proxy)
 
-    def _open(self, url: str):
-        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    def _open(self, url: str, headers: dict[str, str] | None = None):
+        hdrs = {"User-Agent": _USER_AGENT}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
         return self._opener.open(req, timeout=self.timeout)
 
     def close(self) -> None:
@@ -165,41 +171,130 @@ class HTTPClient:
         expected_size: int | None = None,
         on_bytes: Optional[Callable[[int], None]] = None,
     ) -> None:
-        """Download ``remote`` to ``dest`` atomically (write to ``.part``, then rename)."""
+        """Download ``remote`` to ``dest`` atomically with HTTP Range resume.
+
+        Writes to ``.part`` and renames on exact size match. If a CDN/upstream
+        proxy (such as Volterra ADC in front of ``ghrsst.jaxa.jp``) truncates a
+        slow stream mid-file, subsequent segments resume from the existing
+        ``.part`` byte offset via ``Range: bytes=<offset>-`` instead of
+        discarding already-transferred data.
+        """
         url = remote_path_to_url(self.base_url, remote, is_dir=False)
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_suffix(dest.suffix + ".part")
-        header_size: int | None = None
-        try:
-            with self._open(url) as resp:
-                cl = resp.headers.get("Content-Length")
-                if cl and cl.isdigit():
-                    header_size = int(cl)
-                with part.open("wb") as f:
-                    while True:
-                        chunk = resp.read(1 << 16)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        if on_bytes is not None:
-                            on_bytes(len(chunk))
-        except urllib.error.HTTPError as e:
-            part.unlink(missing_ok=True)
-            if e.code == 404:
-                raise RemoteNotFound(remote) from e
-            if e.code in _RETRYABLE_HTTP_CODES:
-                raise _TransientHTTPError(f"HTTP {e.code} downloading {url}") from e
-            raise
-        except Exception:
-            part.unlink(missing_ok=True)
-            raise
 
-        actual = part.stat().st_size
-        target_size = expected_size if expected_size is not None else header_size
-        if target_size is not None and actual != target_size:
-            part.unlink(missing_ok=True)
-            raise OSError(f"Size mismatch for {remote}: got {actual}, expected {target_size}")
-        part.replace(dest)
+        target_size: int | None = expected_size
+        offset = 0
+        if part.exists():
+            existing = part.stat().st_size
+            if existing > 0 and (target_size is None or existing < target_size):
+                offset = existing
+                if on_bytes is not None:
+                    on_bytes(offset)
+            else:
+                part.unlink(missing_ok=True)
+
+        retried_416 = False
+        for seg in range(1, _MAX_RESUME_SEGMENTS + 1):
+            req_headers = {"Range": f"bytes={offset}-"} if offset > 0 else None
+            before = offset
+            range_ignored = False
+            try:
+                with self._open(url, headers=req_headers) as resp:
+                    status = getattr(resp, "status", 200)
+                    if offset > 0 and status == 206:
+                        cr = resp.headers.get("Content-Range", "").strip()
+                        m = _CONTENT_RANGE_RE.match(cr)
+                        if not m or int(m.group(1)) != offset:
+                            raise OSError(f"Unexpected Content-Range {cr!r} for {remote} at offset {offset}")
+                        if m.group(3).isdigit():
+                            total = int(m.group(3))
+                            if target_size is None:
+                                target_size = total
+                            elif total != target_size:
+                                part.unlink(missing_ok=True)
+                                raise OSError(f"Size mismatch for {remote}: server total {total}, expected {target_size}")
+                        mode = "ab"
+                    else:
+                        # Fresh 200 response (either offset == 0 or server ignored Range).
+                        if offset > 0:
+                            range_ignored = True
+                            if on_bytes is not None:
+                                on_bytes(-offset)
+                            offset = 0
+                            before = 0
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            cl_int = int(cl)
+                            if target_size is None:
+                                target_size = cl_int
+                            elif cl_int != target_size:
+                                part.unlink(missing_ok=True)
+                                raise OSError(
+                                    f"Size mismatch for {remote}: Content-Length {cl_int}, expected {target_size}"
+                                )
+                        mode = "wb"
+
+                    with part.open(mode) as f:
+                        while True:
+                            chunk = resp.read(1 << 16)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            offset += len(chunk)
+                            if on_bytes is not None:
+                                on_bytes(len(chunk))
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    part.unlink(missing_ok=True)
+                    raise RemoteNotFound(remote) from e
+                if e.code == 416 and offset > 0 and not retried_416:
+                    # Stale/corrupt .part offset — discard and restart from 0 once.
+                    retried_416 = True
+                    part.unlink(missing_ok=True)
+                    if on_bytes is not None:
+                        on_bytes(-offset)
+                    offset = 0
+                    continue
+                if e.code in _RETRYABLE_HTTP_CODES:
+                    raise _TransientHTTPError(f"HTTP {e.code} downloading {url}") from e
+                raise
+            except _TRANSIENT as e:
+                # Preserve .part if we made forward progress and resume cleanly.
+                actual = part.stat().st_size if part.exists() else 0
+                if (
+                    not range_ignored
+                    and actual > before
+                    and (target_size is None or actual < target_size)
+                    and seg < _MAX_RESUME_SEGMENTS
+                ):
+                    offset = actual
+                    logger.warning(
+                        f"Interrupted stream for {remote} at {actual}/{target_size} ({e}); "
+                        f"resuming via Range (segment {seg + 1}/{_MAX_RESUME_SEGMENTS})"
+                    )
+                    continue
+                raise
+
+            actual = part.stat().st_size if part.exists() else 0
+            if target_size is not None and actual > target_size:
+                part.unlink(missing_ok=True)
+                raise OSError(f"Size mismatch for {remote}: got {actual}, expected {target_size}")
+            if target_size is not None and actual < target_size:
+                if not range_ignored and actual > before and seg < _MAX_RESUME_SEGMENTS:
+                    offset = actual
+                    logger.warning(
+                        f"Truncated stream for {remote} at {actual}/{target_size}; "
+                        f"resuming via Range (segment {seg + 1}/{_MAX_RESUME_SEGMENTS})"
+                    )
+                    continue
+                if actual == 0 or range_ignored:
+                    part.unlink(missing_ok=True)
+                raise OSError(f"Size mismatch for {remote}: got {actual}, expected {target_size}")
+            part.replace(dest)
+            return
+
+        raise OSError(f"Exceeded max Range resume segments ({_MAX_RESUME_SEGMENTS}) for {remote}")
 
     def __enter__(self) -> "HTTPClient":
         return self
